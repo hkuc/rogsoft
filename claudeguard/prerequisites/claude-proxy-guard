@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+
+iptables=/usr/sbin/iptables
+ip6tables=/usr/sbin/ip6tables
+dns_policy=/jffs/configs/claude-proxy-only.conf
+fake_ip_range=198.18.0.0/16
+
+fake_ip_rule() {
+  "$iptables" "$@" -i br+ -d "$fake_ip_range" -j REJECT
+}
+
+direct_rule() {
+  action=$1
+  filter=$2
+  chain=$3
+  subnet=$4
+  shift 4
+  set -- "$@" -d "$subnet" -m comment --comment claude-direct-guard -j REJECT
+
+  case "$action" in
+    apply)
+      "$filter" -C "$chain" "$@" 2>/dev/null ||
+        "$filter" -I "$chain" 1 "$@"
+      ;;
+    status)
+      "$filter" -C "$chain" "$@"
+      ;;
+    remove-direct)
+      if "$filter" -C "$chain" "$@" 2>/dev/null; then
+        "$filter" -D "$chain" "$@"
+      fi
+      ;;
+  esac
+}
+
+direct_rules() {
+  # https://platform.claude.com/docs/en/api/ip-addresses
+  # Local proxy sockets take OUTPUT after the LAN connection is intercepted.
+  for subnet_v4 in 160.79.104.0/23 153.61.224.0/22; do
+    direct_rule "$1" "$iptables" FORWARD "$subnet_v4" -i br+
+    direct_rule "$1" "$iptables" OUTPUT "$subnet_v4"
+  done
+  direct_rule "$1" "$ip6tables" FORWARD 2607:6bc0::/48 -i br+
+  direct_rule "$1" "$ip6tables" OUTPUT 2607:6bc0::/48
+}
+
+case "${1:-status}" in
+  apply)
+    test -r "$dns_policy"
+    fake_ip_rule -C FORWARD 2>/dev/null || fake_ip_rule -I FORWARD 1
+    direct_rules apply
+    ;;
+  status)
+    test -r "$dns_policy"
+    fake_ip_rule -C FORWARD
+    direct_rules status
+    printf '%s\n' 'Claude DNS policy is installed.' 'LAN forwarding of Clash synthetic IPs is blocked.' 'Direct connections to Anthropic ingress IPv4 and IPv6 ranges are rejected.'
+    ;;
+  remove-direct)
+    direct_rules remove-direct
+    ;;
+  *)
+    printf '%s\n' 'Usage: claude-proxy-guard {apply|status|remove-direct}' >&2
+    exit 2
+    ;;
+esac
